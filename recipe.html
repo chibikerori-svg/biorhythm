@@ -71,6 +71,16 @@
   .tab-content { display: none; }
   .tab-content.active { display: block; }
 
+  .warn-bar {
+    display: none;
+    background: #fdeaea;
+    color: #a5433f;
+    font-size: 0.75rem;
+    line-height: 1.7;
+    padding: 10px 16px;
+    border-bottom: 1px solid #f3cfcf;
+  }
+
   .container {
     max-width: 640px;
     margin: 0 auto;
@@ -427,6 +437,7 @@
   }
 
   .detail ul, .detail ol { padding-left: 1.3em; }
+  .detail ol.self-num { list-style: none; padding-left: 0; }
 
   .detail li {
     font-size: 0.88rem;
@@ -482,6 +493,8 @@
   <h1>🍳 わたしのレシピ帳</h1>
   <p>つくったレシピをためて、いつでもさがせる</p>
 </header>
+
+<div class="warn-bar" id="warn-bar"></div>
 
 <div class="tabs">
   <button class="tab-btn active" data-tab="search" onclick="switchTab('search')">🔍 さがす</button>
@@ -625,6 +638,18 @@
       <input type="file" id="import-file" accept="application/json,.json" style="display:none" onchange="importJSON(event)">
       <div class="search-hint">読み込むと、同じIDのレシピは上書きされます。</div>
     </div>
+
+    <div class="field-card">
+      <label class="field-label">保存のしくみ</label>
+      <div class="search-hint" style="margin-top:0">
+        レシピは<b>いま見ているブラウザの中</b>に保存されます（GitHubには送られません）。<br>
+        ・別の端末・別のブラウザとは共有されません<br>
+        ・開くときのURLが変わると、別のデータとして扱われます<br>
+        ・プライベートモードやアプリ内ブラウザでは消えることがあります<br>
+        端末を移すときや念のためのバックアップには、上の「JSONで書き出す」を使ってください。
+      </div>
+      <div class="search-hint" id="storage-state" style="margin-top:8px"></div>
+    </div>
   </div>
 </div>
 
@@ -635,6 +660,7 @@
 
 <script>
 const STORAGE_KEY = 'recipes_v1';
+const META_KEY = 'recipes_meta_v1';
 const CATEGORIES = ['和食','洋食','中華','エスニック','スイーツ','作りおき','その他'];
 const SCOPES = [
   { key: 'all',         label: 'すべて' },
@@ -649,7 +675,45 @@ let scope = 'all';
 let categoryFilter = '';
 let favOnly = false;
 
+let storageOK = true;
+let memoryData = [];   // 保存できない環境でも、その場では使えるようにするための退避先
+
+function checkStorage() {
+  try {
+    localStorage.setItem('__recipe_test__', '1');
+    localStorage.removeItem('__recipe_test__');
+    return true;
+  } catch(e) { return false; }
+}
+
+function showWarn(msg) {
+  const el = document.getElementById('warn-bar');
+  el.textContent = msg;
+  el.style.display = 'block';
+}
+
+// 「ブラウザがデータごと消しているのか」を見分けるための記録。
+// 開くたびに回数が増えるので、いつ開いても1回のままなら消されている。
+function getMeta() {
+  try { return JSON.parse(localStorage.getItem(META_KEY) || '{}') || {}; }
+  catch(e) { return {}; }
+}
+
+function setMeta(meta) {
+  try { localStorage.setItem(META_KEY, JSON.stringify(meta)); } catch(e) {}
+}
+
+function touchMeta(kind) {
+  if(!storageOK) return;
+  const meta = getMeta();
+  const now = new Date().toISOString();
+  if(kind === 'open') { meta.opens = (meta.opens || 0) + 1; meta.lastOpened = now; }
+  else { meta.lastSaved = now; }
+  setMeta(meta);
+}
+
 function getData() {
+  if(!storageOK) return memoryData;
   try {
     const arr = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
     return Array.isArray(arr) ? arr : [];
@@ -657,7 +721,17 @@ function getData() {
 }
 
 function setData(list) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+  if(storageOK) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+      touchMeta('save');
+      return;
+    } catch(e) {
+      storageOK = false;
+      showWarn('⚠️ 保存できませんでした。ブラウザの設定か空き容量が原因かもしれません。「📦 データ」から書き出して残してください。');
+    }
+  }
+  memoryData = list;
 }
 
 function escapeHtml(str) {
@@ -861,7 +935,10 @@ function openDetail(id) {
   const terms = getTerms();
 
   const ing = (r.ingredients || []).map(i => '<li>' + highlight(i, terms) + '</li>').join('');
-  const steps = (r.steps || []).map(s => '<li>' + highlight(s, terms) + '</li>').join('');
+  const stepList = r.steps || [];
+  // 手順そのものに①②…が付いているときは、番号を二重に出さない
+  const selfNum = stepList.length > 0 && stepList.every(s => RE_STEP_MARK.test(String(s).trim()));
+  const steps = stepList.map(s => '<li>' + highlight(s, terms) + '</li>').join('');
   const tags = (r.tags || []).map(t => '<span class="badge tag">#' + escapeHtml(t) + '</span>').join('');
 
   document.getElementById('detail').innerHTML =
@@ -877,7 +954,7 @@ function openDetail(id) {
       tags +
     '</div>' +
     (ing ? '<h3>🥕 材料</h3><ul>' + ing + '</ul>' : '') +
-    (steps ? '<h3>🍳 作り方</h3><ol>' + steps + '</ol>' : '') +
+    (steps ? '<h3>🍳 作り方</h3><ol' + (selfNum ? ' class="self-num"' : '') + '>' + steps + '</ol>' : '') +
     (r.memo ? '<h3>📝 メモ</h3><div class="memo">' + highlight(r.memo, terms) + '</div>' : '') +
     '<div class="detail-actions">' +
       '<button class="btn btn-primary" onclick="editRecipe(\'' + r.id + '\')">編集する</button>' +
@@ -925,19 +1002,60 @@ const RE_QTY = /([0-9０-９½¼¾][0-9０-９./〜~-]*\s*(?:g|ｇ|kg|mg|ml|mL|c
 const RE_DIVIDER = /^[\s\-–—ー－_＿=＝*＊~〜･・.。､、●◎○◆■▲▼△▽☆★♪♡♥❤︎▬※+＋|｜]+$/;
 
 const RE_HASHTAG = /[#＃]([^\s#＃、,]+)/g;
-const RE_EMOJI = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2190}-\u{21FF}\u{2B00}-\u{2BFF}\u{FE0F}\u{20E3}\u{2022}\u{25A0}-\u{25FF}]/gu;
+// 絵文字。❶➀➊ などの丸数字は手順番号なので範囲から外してある
+const RE_EMOJI = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{2775}\u{2794}-\u{27BF}\u{2190}-\u{21FF}\u{2B00}-\u{2BFF}\u{FE0F}\u{20E3}\u{2022}\u{25A0}-\u{25FF}]/gu;
 
 function stripHashtags(line) {
   return line.replace(RE_HASHTAG, '').trim();
 }
 
-const RE_STEP_NUM = /^(?:[①-⑳]|[❶-❿]|[1-9１-９][0-9０-９]?\s*[.．)）:：、]|step\s*[0-9０-９]+)/i;
+// 丸数字（①-⑳ ❶-❿ ➀-➉ ➊-➓）
+const CIRCLED = '\\u2460-\\u2473\\u2776-\\u277F\\u2780-\\u2793';
+const RE_CIRCLED_ONE = new RegExp('[' + CIRCLED + ']');
+
+// 行頭の手順番号（①… / 1. / step 2 など）
+const RE_STEP_MARK = new RegExp(
+  '^(?:[' + CIRCLED + ']|[1-9１-９][0-9０-９]?\\s*[.．)）:：、]|step\\s*[0-9０-９]+[:：.]?)', 'i');
+
+// 丸数字を数値にする（丸数字でなければ 0）
+function circledValue(ch) {
+  const c = ch ? ch.codePointAt(0) : 0;
+  if(c >= 0x2460 && c <= 0x2473) return c - 0x2460 + 1;  // ①-⑳
+  if(c >= 0x2776 && c <= 0x277F) return c - 0x2776 + 1;  // ❶-❿
+  if(c >= 0x2780 && c <= 0x2789) return c - 0x2780 + 1;  // ➀-➉
+  if(c >= 0x278A && c <= 0x2793) return c - 0x278A + 1;  // ➊-➓
+  return 0;
+}
+
+function stripListMark(line) {
+  return line.replace(/^[\s･・•◦‧∙⚫▪️■◆◇○●☆★※>＞\-–—*+]+/, '');
+}
 
 function stripBullet(line) {
-  return line
-    .replace(/^[\s･・•◦‧∙⚫▪️■◆◇○●☆★※>＞\-–—*+]+/, '')
-    .replace(/^[\s]*(?:[①-⑳]|[❶-❿]|[1-9１-９][0-9０-９]?\s*[.．)）:：、]|step\s*[0-9０-９]+[:：.]?)\s*/i, '')
-    .trim();
+  return stripListMark(line).replace(RE_STEP_MARK, '').replace(/^\s+/, '').trim();
+}
+
+// 「①〜する。②〜する」のように1行に複数の手順が入っている場合に分ける。
+// 「①のタレを②に加える」のような参照と区別するため、直前が空白か句読点で、
+// かつ番号が続き番号（②の次は③）のときだけ切れ目とみなす。
+function splitNumberedSteps(body) {
+  if(!RE_STEP_MARK.test(body)) return [];
+  const parts = [];
+  let start = 0;
+  let cur = circledValue(body[0]);
+  for(let i = 1; i < body.length; i++) {
+    const v = circledValue(body[i]);
+    if(!v || !cur || v !== cur + 1) continue;
+    if(!/[\s。．.、,!！?？]/.test(body[i - 1])) continue;
+    const seg = body.slice(start, i).trim();
+    if(!seg || !seg.replace(RE_CIRCLED_ONE, '').trim()) continue;
+    parts.push(seg);
+    start = i;
+    cur = v;
+  }
+  const last = body.slice(start).trim();
+  if(last) parts.push(last);
+  return parts;
 }
 
 function stripDeco(line) {
@@ -1020,11 +1138,13 @@ function parseCaption(text) {
     if(section === 'ing') {
       out.ingredients.push(clean);
     } else if(section === 'step') {
-      // ①②… の付いた行が手順の区切り。番号のない行は前の手順の続きとみなす
-      const numbered = RE_STEP_NUM.test(trimMarks(deco.replace(/^[\s･・•◦●○◆■☆★※>＞\-–—*+]+/, '')));
-      if(numbered) { out.steps.push(clean); numberedSteps = true; }
+      // ①②… の付いた行が手順の区切り。番号はそのまま残す。
+      // 番号のない行は前の手順の続きとみなす
+      const body = stripListMark(deco).trim();
+      const pieces = splitNumberedSteps(body);
+      if(pieces.length) { pieces.forEach(p => out.steps.push(p)); numberedSteps = true; }
       else if(numberedSteps && out.steps.length) out.steps[out.steps.length-1] += ' ' + clean;
-      else out.steps.push(clean);
+      else if(body) out.steps.push(body);
     } else if(section === 'memo') {
       memo.push(clean);
     } else if(!RE_NOISE.test(clean) && !RE_META_LINE.test(trimMarks(clean))
@@ -1199,6 +1319,21 @@ function renderData() {
     { num: list.filter(r => r.fav).length, lbl: 'お気に入り' },
     { num: new Set(list.map(r => r.category)).size, lbl: 'カテゴリ' }
   ];
+  const meta = storageOK ? getMeta() : {};
+  const stamp = iso => {
+    if(!iso) return '記録なし';
+    const d = new Date(iso);
+    return isNaN(d) ? '記録なし'
+      : (d.getMonth()+1) + '/' + d.getDate() + ' ' + String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
+  };
+  document.getElementById('storage-state').innerHTML = storageOK
+    ? '現在の状態：保存できています（' + list.length + '件）<br>'
+      + 'このブラウザで開いた回数：<b>' + (meta.opens || 1) + '回</b>'
+      + '／前回の保存：' + stamp(meta.lastSaved) + '<br>'
+      + 'URL：' + escapeHtml(location.href) + '<br>'
+      + '<span style="color:#a5765c">※ 開き直しても回数が1回のままなら、ブラウザがデータを消しています。</span>'
+    : '現在の状態：⚠️ このブラウザでは保存できません。閉じると消えます。';
+
   document.getElementById('stats-grid').innerHTML = stats.map(s =>
     '<div class="stat"><div class="num">' + s.num + '</div><div class="lbl">' + s.lbl + '</div></div>'
   ).join('');
@@ -1307,6 +1442,12 @@ document.addEventListener('keydown', e => {
 });
 
 // Init
+storageOK = checkStorage();
+if(!storageOK) {
+  showWarn('⚠️ このブラウザではレシピを保存できません（プライベートモードか、アプリ内ブラウザで開いている可能性があります）。'
+         + 'このページを閉じると消えてしまうので、Safari や Chrome で開き直してください。');
+}
+touchMeta('open');
 buildChips();
 renderList();
 </script>
